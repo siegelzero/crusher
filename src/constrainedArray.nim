@@ -5214,8 +5214,9 @@ proc reduceDomain*[T](carray: ConstrainedArray[T]): seq[seq[T]] =
                     # Channel skipped: use domainMin/domainMax for feasibility
                     var tempAssign = initTable[int, T]()
 
+                    var rem0 = currentDomain[p0].len  # PackedSet.len is O(n); track locally
                     for v0 in toSeq(currentDomain[p0].items):
-                        if currentDomain[p0].len <= 1: break  # never empty a domain
+                        if rem0 <= 1: break  # never empty a domain
                         tempAssign[p0] = v0
                         var hasSupport = false
                         for v1 in currentDomain[p1].items:
@@ -5228,10 +5229,12 @@ proc reduceDomain*[T](carray: ConstrainedArray[T]): seq[seq[T]] =
                                     break
                         if not hasSupport:
                             currentDomain[p0].excl(v0)
+                            dec rem0
                             outerChanged = true
 
+                    var rem1 = currentDomain[p1].len
                     for v1 in toSeq(currentDomain[p1].items):
-                        if currentDomain[p1].len <= 1: break  # never empty a domain
+                        if rem1 <= 1: break  # never empty a domain
                         tempAssign[p1] = v1
                         var hasSupport = false
                         for v0 in currentDomain[p0].items:
@@ -5244,6 +5247,7 @@ proc reduceDomain*[T](carray: ConstrainedArray[T]): seq[seq[T]] =
                                     break
                         if not hasSupport:
                             currentDomain[p1].excl(v1)
+                            dec rem1
                             outerChanged = true
 
             elif idxPositions.len >= 3:

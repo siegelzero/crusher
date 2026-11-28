@@ -272,17 +272,61 @@ proc appendBound[T](state: TabuState[T], ci, x: int, farStart: int): int =
         if su >= farStart or mc.mmnoMachine(u) != m: continue
         result = max(result, su + mc.currentDurs[u])
 
+proc unitConstraints[T](state: TabuState[T], units, durOf: seq[int]):
+        (seq[seq[(int, bool)]], Table[int, seq[int]]) =
+    ## The constraints besides the no-overlaps and the objective bound each
+    ## unit reaches through the positions that move with its start or its
+    ## duration (probed at one other value), as (ci, touched by the
+    ## duration), and the units of each such constraint.
+    let bc = state.boundConstraint
+    var cIndex = initTable[pointer, int]()
+    for ci, c in state.constraints: cIndex[cast[pointer](c)] = ci
+    var skipC: PackedSet[int]
+    for ci in state.compactMmno: skipC.incl(ci)
+    if bc != nil: skipC.incl(cIndex[cast[pointer](bc)])
+    proc reach(p: int): seq[int] =
+        result = @[p]
+        let dom {.cursor.} = state.compactSortedDomain(p)
+        if dom.len < 2: return
+        let v0 = state.assignment[p]
+        let v1 = if dom[^1] != v0: dom[^1] else: dom[0]
+        let before = state.assignment
+        state.assignValueLean(p, v1)
+        for q in 0..<before.len:
+            if q != p and state.assignment[q] != before[q]: result.add(q)
+        state.assignValueLean(p, v0)
+    var consOf = newSeq[seq[(int, bool)]](units.len)
+    var unitsOf = initTable[int, seq[int]]()
+    for u, sp in units:
+        var touch = initTable[int, bool]()
+        for q in reach(sp):
+            for c in state.constraintsAtPosition[q]:
+                let ci = cIndex[cast[pointer](c)]
+                if ci notin skipC and ci notin touch: touch[ci] = false
+        if durOf[u] >= 0:
+            for q in reach(durOf[u]):
+                for c in state.constraintsAtPosition[q]:
+                    let ci = cIndex[cast[pointer](c)]
+                    if ci notin skipC: touch[ci] = true
+        for ci, d in touch.pairs:
+            consOf[u].add((ci, d))
+            unitsOf.mgetOrPut(ci, @[]).add(u)
+    (consOf, unitsOf)
+
 type ReorderEvent = tuple[isEnd: bool, unit: int]
 
 proc reorderTrial[T](state: TabuState[T], events: seq[ReorderEvent], units: seq[int],
-                     durOf: seq[int], i, j: int, log: var seq[(int, T)],
-                     rp = -1, rv = T(0)): bool =
+                     durOf: seq[int], consOf: seq[seq[(int, bool)]], unitsOf: Table[int, seq[int]],
+                     i, j: int, log: var seq[(int, T)], rp = -1, rv = T(0)): bool =
     ## Lean-simulates moving events[i] to place j (with rp >= 0: setting rp
     ## to rv first, a reassignment of events[i]'s unit) and decoding the
     ## schedule after it; the simulation stays applied (undo with `log`).
     ## False when the new order is invalid or an event could not be placed.
     ## durOf[u] is the duration position of unit u when it has an anchored
-    ## task, else -1.
+    ## task, else -1. A constraint (unitConstraints) whose units are all
+    ## decoded is final: violated, the trial fails at once (saeling
+    ## j0050_m016: ~1/5 of the trials decoded to the end of the order, ~460
+    ## assignments each, to fail on a precedence settled long before).
     template sim(p: int, v: T) =
         log.add((p, state.assignment[p]))
         state.assignValueLean(p, v)
@@ -369,6 +413,20 @@ proc reorderTrial[T](state: TabuState[T], events: seq[ReorderEvent], units: seq[
         elif parked[u]:
             let sp = units[u]
             sim(sp, T(int(state.assignment[sp]) + shift))
+    var done = newSeq[bool](units.len)     # decoded: start and end placed
+    for u in 0..<units.len: done[u] = not open[u] and not parked[u]
+    proc settles(state: TabuState[T], u: int): bool =
+        ## Marks u decoded; false when a constraint all of whose units are
+        ## decoded is violated
+        done[u] = true
+        for (ci, _) in consOf[u]:
+            var all = true
+            for v in unitsOf[ci]:
+                if not done[v]:
+                    all = false
+                    break
+            if all and state.constraints[ci].penalty() > 0: return false
+        true
     var hardRef = state.otherHard()
     var prevT = if k0 > 0: int(state.assignment[units[order[k0 - 1].unit]]) else: low(int)
     var cands: seq[int]
@@ -419,6 +477,7 @@ proc reorderTrial[T](state: TabuState[T], events: seq[ReorderEvent], units: seq[
                 return false
             prevT = int(state.assignment[sp])
             if prevT + maxDur >= farStart: return false
+            if dp < 0 and not state.settles(e.unit): return false
         else:
             # End event: shortest duration, the anchored task right after
             # another task's end
@@ -469,6 +528,7 @@ proc reorderTrial[T](state: TabuState[T], events: seq[ReorderEvent], units: seq[
             if not placed: return false
             prevT = s0 + int(state.assignment[dp]) - off
             if prevT + maxDur >= farStart: return false
+            if not state.settles(e.unit): return false
         hardRef = state.otherHard()
     true
 
@@ -521,6 +581,7 @@ proc reorderSchedule[T](state: TabuState[T], budget: float, shouldStop: ptr Atom
     let t0 = epochTime()
     let (units, durOf, sortedEvents) = state.reorderEvents()
     var events = sortedEvents
+    let (consOf, unitsOf) = state.unitConstraints(units, durOf)
     state.buildReassign(units, durOf)
     var reassignable: seq[int]   # units with reassignment positions
     for u, sp in units:
@@ -588,7 +649,7 @@ proc reorderSchedule[T](state: TabuState[T], budget: float, shouldStop: ptr Atom
             inc state.reorderTrials
         let slack0 = state.boundSlack()
         log.setLen(0)
-        let ok = state.reorderTrial(events, units, durOf, i, j, log, rp, rv)
+        let ok = state.reorderTrial(events, units, durOf, consOf, unitsOf, i, j, log, rp, rv)
         let keep = ok and state.cost == bc.penalty() and (kick > 0 or state.boundSlack() <= slack0)
         let gain = keep and state.boundSlack() < slack0
         finals.setLen(0)
@@ -698,40 +759,7 @@ proc constructSchedule[T](state: TabuState[T], budget: float): bool =
                 ownerOf[k][x] = u
                 kindOf[k][x] = 1
                 anchTasks[u].add((k, x))
-    # Constraints (besides the no-overlaps and the bound) per unit, from the
-    # positions that move with its start (S) and its duration (D)
-    var cIndex = initTable[pointer, int]()
-    for ci, c in state.constraints: cIndex[cast[pointer](c)] = ci
-    var skipC: PackedSet[int]
-    for ci in state.compactMmno: skipC.incl(ci)
-    if bc != nil: skipC.incl(cIndex[cast[pointer](bc)])
-    proc reach(p: int): seq[int] =
-        result = @[p]
-        let dom {.cursor.} = state.compactSortedDomain(p)
-        if dom.len < 2: return
-        let v0 = state.assignment[p]
-        let v1 = if dom[^1] != v0: dom[^1] else: dom[0]
-        let before = state.assignment
-        state.assignValueLean(p, v1)
-        for q in 0..<before.len:
-            if q != p and state.assignment[q] != before[q]: result.add(q)
-        state.assignValueLean(p, v0)
-    var consOf = newSeq[seq[(int, bool)]](nu)      # (ci, touches D)
-    var unitsOf = initTable[int, seq[int]]()
-    for u, sp in units:
-        var touch = initTable[int, bool]()
-        for q in reach(sp):
-            for c in state.constraintsAtPosition[q]:
-                let ci = cIndex[cast[pointer](c)]
-                if ci notin skipC and ci notin touch: touch[ci] = false
-        if durOf[u] >= 0:
-            for q in reach(durOf[u]):
-                for c in state.constraintsAtPosition[q]:
-                    let ci = cIndex[cast[pointer](c)]
-                    if ci notin skipC: touch[ci] = true
-        for ci, d in touch.pairs:
-            consOf[u].add((ci, d))
-            unitsOf.mgetOrPut(ci, @[]).add(u)
+    let (consOf, unitsOf) = state.unitConstraints(units, durOf)
     var status = newSeq[int](nu)      # 0 waiting, 1 open (start placed), 2 complete
     var origIdx = newSeq[int](nu)
     for k, e in order:
